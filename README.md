@@ -6,7 +6,7 @@ Visual Bookmarks Pro is a secure, self-hosted PHP/SQLite web application that tr
 
 ## ✨ Features
 
-* **Automated Visuals:** Automatically scrapes webpage titles and site icons and stores a preview image locally for every link: the YouTube thumbnail, else the page's og:image, else a Thum.io screenshot. Links without a preview show the site icon.
+* **Automated Visuals:** Automatically scrapes webpage titles and stores the site icon and a preview image locally for every link: the YouTube thumbnail, else the page's og:image, else a Thum.io screenshot. Links without a preview show the site icon.
 * **Desktop-like Experience:** Drag and drop bookmark cards directly into folders, and double-click cards to instantly visit the links.
 * **Advanced Organization:** Nested folders in a collapsible tree that stays in view while scrolling and can be resized, a breadcrumb path, folder cards showing a 2×2 mosaic of the links inside, and a comma-separated multi-tag system for granular filtering.
 * **Privacy:** No referrer is sent, Bootstrap is served locally, icons and previews are fetched by the server, and a Content-Security-Policy keeps the page to its own origin. Server-side fetches only reach public addresses.
@@ -50,7 +50,7 @@ To run Visual Bookmarks Pro, your web server must support the following:
 * `functions.php` - Core configuration, SQLite database connection, and scraping utilities.
 * `save.php` - The secure endpoint handled by the browser bookmarklet popup.
 * `app.js` - The frontend logic: folder tree, cards, drag & drop and dialogs.
-* `icon.php` - Serves site icons from the server-side cache.
+* `icon.php` - Fetches the icon of a site that is not stored yet; stored icons are served as static files.
 * `vendor/` - Bootstrap and Bootstrap Icons, served locally.
 * `bookmark.png` - The application icon.
 

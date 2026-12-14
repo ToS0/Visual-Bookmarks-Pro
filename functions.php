@@ -79,6 +79,11 @@ $pdo->exec("INSERT OR IGNORE INTO folders (name) SELECT DISTINCT folder FROM boo
 
 $pdo->exec("CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT)");
 
+// Site icons, one row per host, see cachedFavicon(): file is the name of the
+// stored image in the icon folder, '' when the host has none; checked_at is the
+// time of the last fetch.
+$pdo->exec("CREATE TABLE IF NOT EXISTS favicons (host TEXT PRIMARY KEY, file TEXT NOT NULL DEFAULT '', checked_at INTEGER NOT NULL DEFAULT 0)");
+
 // Random secret per installation, created on first use and kept in settings.
 function appSecret(PDO $pdo, $key) {
     $stmt = $pdo->prepare("SELECT value FROM settings WHERE name = ?");
@@ -639,21 +644,61 @@ function isBookmarkedHost(PDO $pdo, $host) {
     return false;
 }
 
-// Favicon of a host, fetched once by the server and kept for 30 days; misses are
-// remembered for 3 days. Large icons declared by the home page come first, as
-// the tile shows the icon at up to 72 px and favicon.ico is often 16 px only.
-// File names are keyed hashes, so nobody can probe the folder for the domains
-// you saved. Returns the file path or null.
-function cachedFavicon(PDO $pdo, $host) {
+// A host without an icon is asked again after this many days at the earliest.
+const ICON_RETRY_DAYS = 3;
+
+// Host of a URL as icons are keyed, lowercase; '' if there is none.
+function urlHost($url) {
+    return strtolower((string)parse_url((string)$url, PHP_URL_HOST));
+}
+
+function isIconHost($host) {
+    return is_string($host) && $host !== '' && strlen($host) <= 253 && preg_match('~^[a-z0-9.-]+$~', $host) === 1;
+}
+
+function faviconRow(PDO $pdo, $host) {
+    $stmt = $pdo->prepare("SELECT file, checked_at FROM favicons WHERE host = ?");
+    $stmt->execute([$host]);
+    return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
+}
+
+function saveFaviconRow(PDO $pdo, $host, $file, $time) {
+    $pdo->prepare("INSERT OR REPLACE INTO favicons (host, file, checked_at) VALUES (?, ?, ?)")->execute([$host, $file, $time]);
+}
+
+// Icon of a host. The server fetches it when a link is saved, or when it is
+// first shown, and keeps it for good: the browser loads it as a static file
+// (faviconPaths), and only the refresh button of a card fetches it again
+// ($force); a failed new attempt keeps the stored icon. A host without an icon
+// is asked again after ICON_RETRY_DAYS. Large icons declared by the home page
+// come first, as the tile shows the icon at up to 72 px and favicon.ico is
+// often 16 px only. File names start with a keyed hash of the host, so nobody
+// can probe the folder for the domains you saved, and end with a hash of the
+// content, so a changed icon gets a new name and browsers may keep every file
+// as long as they like. Returns the file path or null.
+function cachedFavicon(PDO $pdo, $host, $force = false) {
     global $iconDir;
     $host = strtolower(trim((string)$host));
-    if ($host === '' || strlen($host) > 253 || !preg_match('~^[a-z0-9.-]+$~', $host)) return null;
+    if (!isIconHost($host)) return null;
+    $row = faviconRow($pdo, $host);
+    $old = $row && $row['file'] !== '' && is_file($iconDir . $row['file']) ? $row['file'] : '';
+    if ($row && !$force) {
+        if ($old !== '') return $iconDir . $old;
+        if ($row['file'] === '' && $row['checked_at'] > time() - ICON_RETRY_DAYS * 86400) return null;
+    }
     $key = appSecret($pdo, 'icon_key');
-    $base = $iconDir . hash_hmac('sha256', 'v2:' . $host, $key);
-    foreach (glob($base . '.*') ?: [] as $file) {
-        $miss = str_ends_with($file, '.none');
-        if (filemtime($file) > time() - ($miss ? 3 : 30) * 86400) return $miss ? null : $file;
-        @unlink($file);
+    $base = hash_hmac('sha256', 'v2:' . $host, $key);
+    // Cache files of earlier versions, which kept no row ("<hash>.png", misses
+    // as "<hash>.none"): take them over instead of asking the site again. Those
+    // from before large icons were preferred (hash without "v2:") are dropped.
+    $legacyV2 = glob($iconDir . $base . '.*') ?: [];
+    $legacy = array_merge($legacyV2, glob($iconDir . hash_hmac('sha256', $host, $key) . '.*') ?: []);
+    if (!$row && !$force) {
+        foreach ($legacyV2 as $file) {
+            $time = (int)filemtime($file);
+            if (!str_ends_with($file, '.none')) { saveFaviconRow($pdo, $host, basename($file), $time); return $file; }
+            if ($time > time() - ICON_RETRY_DAYS * 86400) { saveFaviconRow($pdo, $host, '', $time); @unlink($file); return null; }
+        }
     }
     $icons = fetchPageMeta('https://' . $host . '/')['icons'];
     usort($icons, fn($a, $b) => iconRank($a['size']) <=> iconRank($b['size']));
@@ -664,12 +709,39 @@ function cachedFavicon(PDO $pdo, $host) {
     foreach (array_slice(array_values(array_unique($candidates)), 0, 5) as $iconUrl) {
         if (($bytes = faviconBytes($iconUrl)) !== null) break;
     }
-    // Icons cached before large icons were preferred (names without "v2:").
-    foreach (glob($iconDir . hash_hmac('sha256', $host, $key) . '.*') ?: [] as $old) @unlink($old);
-    if ($bytes === null) { touch($base . '.none'); return null; }
-    $file = $base . '.' . imageExtension($bytes);
-    file_put_contents($file, $bytes);
-    return $file;
+    $name = $old;
+    if ($bytes !== null) {
+        $new = $base . '-' . substr(hash('sha256', $bytes), 0, 16) . '.' . imageExtension($bytes);
+        if (is_file($iconDir . $new) || file_put_contents($iconDir . $new, $bytes) !== false) $name = $new;
+    }
+    saveFaviconRow($pdo, $host, $name, time());
+    foreach (array_merge($legacy, $old !== '' ? [$iconDir . $old] : []) as $file) {
+        if ($file !== $iconDir . $name) @unlink($file);
+    }
+    return $name !== '' ? $iconDir . $name : null;
+}
+
+// Stored icons of the given hosts for the client: host => path below the app
+// folder, '' for a host without an icon. Left out are hosts the server has not
+// fetched yet, whose file is gone or whose miss is older than ICON_RETRY_DAYS;
+// the browser asks icon.php for them, which fetches and stores the icon.
+function faviconPaths(PDO $pdo, array $hosts) {
+    global $iconDir;
+    $hosts = array_values(array_unique(array_filter($hosts, 'isIconHost')));
+    $dir = basename(rtrim($iconDir, '/')) . '/';
+    $paths = [];
+    foreach (array_chunk($hosts, 500) as $chunk) { // older SQLite allows 999 parameters
+        $stmt = $pdo->prepare("SELECT host, file, checked_at FROM favicons WHERE host IN (" . implode(',', array_fill(0, count($chunk), '?')) . ")");
+        $stmt->execute($chunk);
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            if ($row['file'] !== '') {
+                if (is_file($iconDir . $row['file'])) $paths[$row['host']] = $dir . $row['file'];
+            } elseif ($row['checked_at'] > time() - ICON_RETRY_DAYS * 86400) {
+                $paths[$row['host']] = '';
+            }
+        }
+    }
+    return $paths;
 }
 
 ?>

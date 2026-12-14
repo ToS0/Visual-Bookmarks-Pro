@@ -1,6 +1,9 @@
 <?php
 // Favicon of a host for the logged-in browser. The server fetches it once from
 // the host itself (see cachedFavicon), so no favicon service learns your bookmarks.
+// The browser only comes here for hosts whose icon is not stored yet (imported
+// links, links from older versions); stored icons arrive with "load" as paths
+// and are loaded as static files.
 require_once 'functions.php';
 
 if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true) {

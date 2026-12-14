@@ -34,8 +34,7 @@ if ($action === 'admin_process' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         set_time_limit(90);
         $meta = fetchPageMeta($bookmark['url']);
         [$path, $source] = refreshPreview($pdo, $bookmark, $meta);
-        $host = parse_url($bookmark['url'], PHP_URL_HOST);
-        if ($host) cachedFavicon($pdo, $host);
+        cachedFavicon($pdo, urlHost($bookmark['url']));
         echo json_encode(['success' => true, 'online' => $meta['online'], 'has_image' => $path !== '', 'source' => $source]);
         exit;
     }
@@ -98,9 +97,14 @@ if ($action === 'load') {
     $rebuild = $offset === 0 && $search === '';
     $previews = $rebuild ? folderPreviews($pdo, $folder) : [];
     $links = $rebuild ? folderLinks($pdo, $folder, $sort) : [];
+    // Stored icons of every host the page shows one for: cards, mosaic tiles
+    // without a preview image and the links of the folder rows
+    $hosts = array_map(fn($b) => urlHost($b['url']), $bookmarks);
+    foreach ($previews as $items) foreach ($items as $it) if ($it['image'] === '') $hosts[] = urlHost($it['url']);
+    foreach ($links as $items) foreach ($items as $it) $hosts[] = urlHost($it['url']);
 
     echo json_encode(['bookmarks' => $bookmarks, 'categories' => $uniqueTags, 'folders' => $folders, 'root_count' => $rootCount,
-        'folder_previews' => (object)$previews, 'folder_links' => (object)$links]);
+        'folder_previews' => (object)$previews, 'folder_links' => (object)$links, 'icons' => (object)faviconPaths($pdo, $hosts)]);
     exit;
 }
 
@@ -166,6 +170,7 @@ if ($action === 'add' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             set_time_limit(90);
             $meta = fetchPageMeta($url);
             [$imagePath] = createPreview($url, $meta);
+            cachedFavicon($pdo, urlHost($url)); // stored with the link, so the page never waits for it
             // The page title comes from a foreign page: store it escaped like all other texts.
             $title = htmlspecialchars($meta['title'] ?? (string)parse_url($url, PHP_URL_HOST));
             $pdo->prepare("INSERT INTO bookmarks (title, url, image, category, folder) VALUES (?, ?, ?, ?, ?)")
@@ -230,7 +235,9 @@ if ($action === 'refresh' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         session_write_close();
         set_time_limit(90);
         [$newImage, $source] = refreshPreview($pdo, $bookmark);
-        echo json_encode(['success' => true, 'newImage' => $newImage, 'source' => $source]);
+        $host = urlHost($bookmark['url']);
+        cachedFavicon($pdo, $host, true); // the only place that fetches a stored icon again
+        echo json_encode(['success' => true, 'newImage' => $newImage, 'source' => $source, 'icon' => faviconPaths($pdo, [$host])[$host] ?? null]);
         exit;
     }
     echo json_encode(['success' => false, 'error' => 'Bookmark not found.']);
@@ -257,6 +264,7 @@ if ($action === 'edit' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             set_time_limit(90);
             [$imagePath] = createPreview($newUrl);
             deleteScreenshot($bookmark['image']);
+            cachedFavicon($pdo, urlHost($newUrl));
         }
         $pdo->prepare("UPDATE bookmarks SET title = ?, url = ?, image = ?, category = ?, folder = ? WHERE id = ?")
             ->execute([$newTitle, $newUrl, $imagePath, $newTags, $newFolder, $id]);

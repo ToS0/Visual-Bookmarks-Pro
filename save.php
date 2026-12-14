@@ -41,6 +41,7 @@ if (isValidBookmarkUrl($url)) {
         set_time_limit(90);
         $meta = fetchPageMeta($url);
         [$imagePath] = createPreview($url, $meta);
+        cachedFavicon($pdo, urlHost($url));
         $title = htmlspecialchars($meta['title'] ?? (string)parse_url($url, PHP_URL_HOST));
         
         $stmt = $pdo->prepare("INSERT INTO bookmarks (title, url, image, category, folder) VALUES (?, ?, ?, ?, ?)");

@@ -18,6 +18,7 @@ let folderTree = { root: { path: '', name: 'Home', count: 0, total: 0, children:
 let rootCount = 0;
 let folderPreviews = {};     // raw subfolder path => [{url, image}], up to 4 links for its card
 let folderLinks = {};        // raw subfolder path => [{id, title, url, folderPath}], first links of its subtree in the chosen sort order, for the list view
+let iconPaths = new Map();   // host => icon file stored by the server, '' if the host has none; hosts not listed go through icon.php
 let dragPayload = null;      // {type: 'bookmarks', ids} or {type: 'folder', path}
 
 // Read-only guests get no editing controls; the page leaves out their dialogs
@@ -196,7 +197,8 @@ function peekLinkHtml(b, cls) {
     try { domain = new URL(b.url).hostname; } catch (e) {}
     const href = /^https?:\/\//i.test(b.url) ? ` href="${esc(b.url)}" target="_blank" rel="noopener noreferrer"` : '';
     const drag = canEdit ? ` data-drag-bookmark="${id}" draggable="true"` : '';
-    const icon = domain ? `<img src="${iconUrl(domain)}" alt="" loading="lazy" draggable="false">` : '<i class="bi bi-link-45deg"></i>';
+    const src = iconUrl(domain);
+    const icon = src ? `<img src="${esc(src)}" alt="" loading="lazy" draggable="false">` : '<i class="bi bi-link-45deg"></i>';
     // links come from several folders, so the tooltip names the folder too
     return `<a class="peek-item${cls}"${href} data-peek-link="${id}"${drag} title="${esc(b.title)}&#10;${esc(b.url)}&#10;${esc(b.folderPath)}">${icon}<span>${esc(b.title || domain || b.url)}</span></a>`;
 }
@@ -281,9 +283,15 @@ function folderCardHtml(node) {
 // no image at all) becomes a drawn tile, so the browser never contacts another site.
 function isLocalImage(src) { return !!src && !/^([a-z][a-z0-9+.-]*:|\/\/)/i.test(src); }
 
-// Favicon through this server; v=2 marks the cache with large icons, so the
-// browser does not keep showing a 16 px icon it cached before.
-function iconUrl(domain) { return `icon.php?d=${encodeURIComponent(domain)}&v=2`; }
+// Favicon of a host, always from this server: the file the server stored for it,
+// null if the host has none, else icon.php, which fetches and stores it. v=2
+// marks the cache with large icons, so the browser does not keep showing a
+// 16 px icon it cached before.
+function iconUrl(domain) {
+    if (!domain) return null;
+    if (iconPaths.has(domain)) return iconPaths.get(domain) || null;
+    return `icon.php?d=${encodeURIComponent(domain)}&v=2`;
+}
 
 // Tile without preview image: the site's icon, or the first letter if it has none.
 // Icons under 48 px are doubled pixel-sharp instead of being blurred up.
@@ -291,7 +299,8 @@ function tileHtml(domain, fallbackName, cls, idAttr = '') {
     const name = (domain || fallbackName || '?').replace(/^www\./, '');
     let hue = 0;
     for (const ch of name) hue = (hue * 31 + ch.codePointAt(0)) % 360;
-    const icon = domain ? `<img class="tile-icon" src="${iconUrl(domain)}" alt="" loading="lazy" draggable="false"
+    const src = iconUrl(domain);
+    const icon = src ? `<img class="tile-icon" src="${esc(src)}" alt="" loading="lazy" draggable="false"
         onload="if (this.naturalWidth < 48) this.classList.add('small')" onerror="this.remove()">` : '';
     return `<div ${idAttr} class="${cls} preview-tile" style="--tile-hue: ${hue}">
         ${icon}<span class="tile-letter">${esc([...name][0].toUpperCase())}</span><span class="tile-domain">${esc(name)}</span></div>`;
@@ -308,7 +317,8 @@ function bookmarkCardHtml(b, isSearch) {
     const id = esc(b.id);
     let domain = '';
     try { domain = new URL(b.url).hostname; } catch (e) {}
-    const favicon = domain ? `<img src="${iconUrl(domain)}" onerror="this.style.display='none'" class="me-2 rounded" style="width: 16px; height: 16px;" alt="" loading="lazy" draggable="false">` : '';
+    const iconSrc = iconUrl(domain);
+    const favicon = iconSrc ? `<img src="${esc(iconSrc)}" onerror="this.style.display='none'" class="me-2 rounded" style="width: 16px; height: 16px;" alt="" loading="lazy" draggable="false">` : '';
     const tags = b.category.split(',').map(t => t.trim()).filter(Boolean)
         .map(t => `<span class="badge bg-secondary-subtle text-secondary border border-secondary-subtle badge-soft me-1 mb-1">${esc(t)}</span>`).join('');
     const folderBadge = isSearch ? `<span class="badge bg-primary-subtle text-primary border border-primary-subtle badge-soft me-1 mb-1"><i class="bi bi-folder-fill me-1"></i>${esc(b.folderPath || 'Home')}</span>` : '';
@@ -422,7 +432,9 @@ async function loadBookmarks(reset = false) {
             return loadBookmarks(true);
         }
         updateFilterDropdowns(data.categories.map(decodeHtml));
+        iconPaths = new Map();
     }
+    Object.entries(data.icons || {}).forEach(([host, path]) => iconPaths.set(host, String(path)));
     allBookmarks = [...allBookmarks, ...bookmarks];
     hasMore = data.bookmarks.length === limit;
     currentPage++;
@@ -696,6 +708,9 @@ async function refreshImage(id) {
     const b = findBookmark(id);
     if (data.success && b) {
         b.image = data.newImage;
+        let host = '';
+        try { host = new URL(b.url).hostname; } catch (e) {}
+        if (host && typeof data.icon === 'string') iconPaths.set(host, data.icon);
         const card = document.querySelector(`.bookmark-card[data-drag-bookmark="${CSS.escape(String(id))}"]`);
         if (card) { card.outerHTML = bookmarkCardHtml(b, document.getElementById('searchInput').value.trim() !== ''); return; }
     }
