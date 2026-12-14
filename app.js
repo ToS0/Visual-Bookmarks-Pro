@@ -17,9 +17,11 @@ let folderList = [];         // [{path, count}], count = bookmarks directly insi
 let folderTree = { root: { path: '', name: 'Home', count: 0, total: 0, children: [] }, nodes: new Map() };
 let rootCount = 0;
 let folderPreviews = {};     // raw subfolder path => [{url, image}], up to 4 links for its card
-let folderLinks = {};        // raw subfolder path => [{id, title, url, folderPath}], first links of its subtree in the chosen sort order, for the list view
+let folderLinks = {};        // raw subfolder path => [{id, title, url, folderPath}], first links of its subtree in its sort order, for the list view
 let iconPaths = new Map();   // host => icon file stored by the server, '' if the host has none; hosts not listed go through icon.php
-let dragPayload = null;      // {type: 'bookmarks', ids} or {type: 'folder', path}
+let dragPayload = null;      // {type: 'bookmarks', ids, reorder} or {type: 'folder', path, reorder}; reorder: may change places in the current folder
+let currentSort = 'date';    // mode the current folder is shown in, as the server reports it
+let viewSort = null;         // mode chosen for this view only (guests, searches), not stored
 
 // Read-only guests get no editing controls; the page leaves out their dialogs
 // and the server refuses every change anyway.
@@ -30,6 +32,7 @@ const editModal = modalFor('editModal');
 const folderModal = modalFor('newFolderModal');
 const moveModal = modalFor('moveFolderModal');
 const importModal = modalFor('importModal');
+const sortScopeModal = modalFor('sortScopeModal');
 const gridContainer = document.getElementById('bookmarkGrid');
 const folderContainer = document.getElementById('folderGrid');
 const treeContainer = document.getElementById('folderTree');
@@ -78,6 +81,8 @@ function remapOpenFolders(oldPath, newPath) {
 }
 
 // --- Folder tree model ---
+// The server sends the folders in tree order, each level sorted in the mode of
+// its parent, so children keep the order in which they arrive.
 function buildTree(folders) {
     const root = { path: '', name: 'Home', count: rootCount, children: [] };
     const nodes = new Map([['', root]]);
@@ -90,7 +95,6 @@ function buildTree(folders) {
     }
     folders.forEach(f => { if (f.path !== '') getNode(f.path).count = f.count; });
     (function finish(node) {
-        node.children.sort((a, b) => collator.compare(a.name, b.name));
         node.total = node.count + node.children.reduce((sum, c) => sum + finish(c), 0);
         return node.total;
     })(root);
@@ -115,9 +119,16 @@ function folderOptionsHtml(excludePath = null) {
 // Drag source attributes of a folder; read-only guests cannot move anything.
 function folderDragAttrs(p) { return canEdit ? ` data-drag-folder="${p}" draggable="true"` : ''; }
 
-function folderMenuHtml(path) {
+// Folder cards also get buttons for their place among their siblings, which
+// work where drag and drop is missing (Firefox for Android).
+const STEP_BUTTONS = [['first', 'chevron-bar-left', 'Move to start'], ['up', 'chevron-left', 'Move one earlier'],
+    ['down', 'chevron-right', 'Move one later'], ['last', 'chevron-bar-right', 'Move to end']];
+function folderMenuHtml(path, withPlace = false) {
     if (!canEdit) return '';
     const p = esc(path);
+    const place = withPlace ? `<li class="d-flex align-items-center gap-1 px-3 py-1"><span class="small text-muted me-auto pe-2">Place</span>
+                ${STEP_BUTTONS.map(([step, icon, title]) => `<button class="btn btn-sm btn-icon-only" type="button" data-folder-action="${step}" data-path="${p}" title="${title}"><i class="bi bi-${icon}"></i></button>`).join('')}</li>
+            <li><hr class="dropdown-divider"></li>` : '';
     return `<div class="dropdown folder-menu-btn">
         <button class="btn btn-icon-only dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false" title="Folder actions"><i class="bi bi-three-dots-vertical"></i></button>
         <ul class="dropdown-menu dropdown-menu-end shadow-sm">
@@ -125,6 +136,7 @@ function folderMenuHtml(path) {
             <li><button class="dropdown-item" type="button" data-folder-action="rename" data-path="${p}"><i class="bi bi-pencil me-2"></i>Rename</button></li>
             <li><button class="dropdown-item" type="button" data-folder-action="move" data-path="${p}"><i class="bi bi-folder-symlink me-2"></i>Move to…</button></li>
             <li><hr class="dropdown-divider"></li>
+            ${place}
             <li><button class="dropdown-item text-danger" type="button" data-folder-action="delete" data-path="${p}"><i class="bi bi-trash3 me-2"></i>Delete</button></li>
         </ul>
     </div>`;
@@ -182,8 +194,8 @@ function mosaicHtml(items) {
 
 // Strip of a folder row in the list view, hidden in the grid, each item one
 // click away: first the subfolders, then, as far as there is room, the links
-// of the whole subtree together in the chosen sort order (newest or most
-// visited first), as the server picked them. Subfolders open, links go
+// of the whole subtree in the folder's sort order, as the server picked them
+// (in a custom order its own links first). Subfolders open, links go
 // straight to the site; a little space separates the two groups. The last
 // chip counts what is not shown; layoutPeeks() fills it in.
 const PEEK_ITEMS = 40, PEEK_LINES = 2;
@@ -273,7 +285,7 @@ function folderCardHtml(node) {
                     <small class="text-muted">${info.join(' · ')}</small>
                 </div>
                 ${folderPeekHtml(node)}
-                ${folderMenuHtml(node.path)}
+                ${folderMenuHtml(node.path, true)}
             </div>
         </div>
     </div>`;
@@ -386,19 +398,22 @@ function updateFilterDropdowns(categories) {
 }
 
 // --- Loading ---
-async function loadBookmarks(reset = false) {
+// keepCount reloads as many links as are shown, so a change of order does not
+// shorten the page and move what is on screen.
+async function loadBookmarks(reset = false, { keepCount = false } = {}) {
     if (!reset && (isLoading || !hasMore)) return;
     const seq = ++loadSeq;
     isLoading = true;
+    const count = reset && keepCount ? Math.max(1, Math.ceil(allBookmarks.length / limit)) * limit : limit;
     if (reset) { currentPage = 0; hasMore = true; selectedIds.clear(); updateBulkAction(); }
 
     const search = document.getElementById('searchInput').value.trim();
     const params = new URLSearchParams({
-        action: 'load', limit, offset: currentPage * limit, search,
+        action: 'load', limit: count, offset: currentPage * limit, search,
         category: document.getElementById('filterCategory').value,
-        sort: document.getElementById('sortOrder').value,
         folder: currentFolder,
     });
+    if (viewSort) params.set('sort', viewSort);
     if (search !== '') params.set('all', '1');
 
     let data;
@@ -433,11 +448,15 @@ async function loadBookmarks(reset = false) {
         }
         updateFilterDropdowns(data.categories.map(decodeHtml));
         iconPaths = new Map();
+        currentSort = data.sort || 'date';
+        sortSelect.value = currentSort;
+        // Search results come from many folders, which have no common custom order
+        sortSelect.querySelector('option[value="custom"]').disabled = search !== '';
     }
     Object.entries(data.icons || {}).forEach(([host, path]) => iconPaths.set(host, String(path)));
     allBookmarks = [...allBookmarks, ...bookmarks];
-    hasMore = data.bookmarks.length === limit;
-    currentPage++;
+    hasMore = data.bookmarks.length === count;
+    currentPage += count / limit;
     renderView(bookmarks, reset);
     isLoading = false;
 }
@@ -452,6 +471,7 @@ function setCurrentFolder(path, replace = false) {
 }
 function navToFolder(path) {
     setCurrentFolder(path);
+    viewSort = null;
     revealFolder(path);
     if (path !== '') { openFolders.add(path); saveOpenFolders(); } // show its subfolders in the tree
     document.getElementById('searchInput').value = '';
@@ -459,7 +479,7 @@ function navToFolder(path) {
     window.scrollTo({ top: 0, behavior: 'instant' }); // every folder opens at the top
     loadBookmarks(true);
 }
-window.addEventListener('popstate', () => { currentFolder = folderFromHash(); revealFolder(currentFolder); loadBookmarks(true); });
+window.addEventListener('popstate', () => { currentFolder = folderFromHash(); viewSort = null; revealFolder(currentFolder); loadBookmarks(true); });
 
 function toggleTreeNode(path) {
     if (openFolders.has(path)) openFolders.delete(path); else openFolders.add(path);
@@ -506,9 +526,13 @@ document.addEventListener('change', e => {
     updateBulkAction();
 });
 
-// --- Drag & drop: bookmarks and folders onto tree rows, folder cards and the path bar ---
+// --- Drag & drop: bookmarks and folders onto tree rows, folder cards and the path bar,
+// and between the cards of the current folder to change their order ---
 let dragOverEl = null;
 let expandTimer = null;
+let placeMarkEl = null;
+
+function isSearching() { return document.getElementById('searchInput').value.trim() !== ''; }
 
 function dropTargetFor(e) {
     const el = e.target.closest ? e.target.closest('[data-drop-folder]') : null;
@@ -521,9 +545,37 @@ function dropTargetFor(e) {
     return el;
 }
 
+// A new place in the current folder: links before or after a link card,
+// folders before or after a folder card. Cards side by side split left and
+// right, rows of the list view top and bottom; on a folder card only the outer
+// quarters count, its middle still moves into the folder.
+function placeFor(e) {
+    if (!dragPayload?.reorder || !e.target.closest) return null;
+    const isFolder = dragPayload.type === 'folder';
+    const el = e.target.closest(isFolder ? '.folder-col' : '.bookmark-card');
+    if (!el || !(isFolder ? folderContainer : gridContainer).contains(el)) return null;
+    const key = isFolder ? el.querySelector('[data-nav]')?.dataset.nav : el.dataset.dragBookmark;
+    if (key === undefined || (isFolder ? key === dragPayload.path : dragPayload.ids.includes(key))) return null;
+    const r = el.getBoundingClientRect();
+    const across = el.parentElement.classList.contains('list-view-active');
+    const f = across ? (e.clientY - r.top) / r.height : (e.clientX - r.left) / r.width;
+    if (isFolder && f > 0.25 && f < 0.75) return null;
+    return { el, key, after: f >= 0.5 };
+}
+
+function markPlace(place) {
+    if (placeMarkEl && placeMarkEl !== place?.el) placeMarkEl.classList.remove('drop-before', 'drop-after');
+    placeMarkEl = place?.el || null;
+    if (place) {
+        place.el.classList.toggle('drop-before', !place.after);
+        place.el.classList.toggle('drop-after', place.after);
+    }
+}
+
 function clearDragState() {
     dragOverEl?.classList.remove('drag-over');
     dragOverEl = null;
+    markPlace(null);
     clearTimeout(expandTimer);
     document.querySelectorAll('.is-dragging').forEach(x => x.classList.remove('is-dragging'));
 }
@@ -534,18 +586,24 @@ document.addEventListener('dragstart', e => {
     if (el.dataset.dragBookmark !== undefined) {
         const id = el.dataset.dragBookmark;
         const ids = selectedIds.has(id) ? [...selectedIds] : [id];
-        dragPayload = { type: 'bookmarks', ids };
+        // Only cards of the current folder change places; links of the folder rows move into folders
+        const here = ids.every(i => allBookmarks.some(b => String(b.id) === i && b.folderPath === currentFolder));
+        dragPayload = { type: 'bookmarks', ids, reorder: here && gridContainer.contains(el) && !isSearching() };
         e.dataTransfer.setData('text/plain', ids.length > 1 ? plural(ids.length, 'bookmark') : (findBookmark(id)?.title || ''));
     } else {
-        dragPayload = { type: 'folder', path: el.dataset.dragFolder };
-        e.dataTransfer.setData('text/plain', dragPayload.path);
+        const path = el.dataset.dragFolder;
+        dragPayload = { type: 'folder', path, reorder: parentPath(path) === currentFolder && !isSearching() };
+        e.dataTransfer.setData('text/plain', path);
     }
     e.dataTransfer.effectAllowed = 'move';
     el.classList.add('is-dragging');
 });
 
 document.addEventListener('dragover', e => {
-    const el = dropTargetFor(e);
+    const place = placeFor(e);
+    markPlace(place);
+    if (place) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }
+    const el = place ? null : dropTargetFor(e);
     if (el !== dragOverEl) {
         dragOverEl?.classList.remove('drag-over');
         dragOverEl = el;
@@ -568,15 +626,26 @@ document.addEventListener('dragover', e => {
 
 document.addEventListener('drop', async e => {
     const payload = dragPayload;
-    const el = dropTargetFor(e);
+    const place = placeFor(e);
+    const el = place ? null : dropTargetFor(e);
     clearDragState();
     dragPayload = null;
-    if (!el || !payload) return;
+    if (!payload || (!place && !el)) return;
     e.preventDefault();
-    const target = el.dataset.dropFolder;
-    if (payload.type === 'folder') await moveFolderTo(payload.path, target);
-    else await moveBookmarks(payload.ids, target);
+    const where = place ? { [place.after ? 'after' : 'before']: place.key } : null;
+    if (payload.type === 'folder') await (place ? reorder('folder', currentFolder, [payload.path], where) : moveFolderTo(payload.path, el.dataset.dropFolder));
+    else await (place ? reorder('bookmark', currentFolder, payload.ids, where) : moveBookmarks(payload.ids, el.dataset.dropFolder));
 });
+
+// New place for links (ids) or subfolders (paths) of a folder: {before|after: key} or {step: first|up|down|last}.
+// A folder sorted another way switches to its custom order, starting from what was shown.
+async function reorder(type, folder, keys, where) {
+    const data = await api('reorder', { type, folder, keys: JSON.stringify(keys), ...where });
+    if (!data.success) { showAlert(data.error || 'Could not change the order.', 'danger'); return null; }
+    if (data.switched) showAlert(`“${baseName(folder)}” is now sorted in custom order`, 'success');
+    await loadBookmarks(true, { keepCount: true });
+    return data;
+}
 
 document.addEventListener('dragend', () => { clearDragState(); dragPayload = null; });
 
@@ -595,6 +664,7 @@ function handleFolderAction(action, path) {
     else if (action === 'rename') openFolderModal('rename', path);
     else if (action === 'move') openMoveModal(path);
     else if (action === 'delete') deleteFolderConfirm(path);
+    else if (STEP_BUTTONS.some(([step]) => step === action)) reorder('folder', parentPath(path), [path], { step: action });
 }
 
 let folderModalState = { mode: 'create', path: '' };
@@ -767,6 +837,19 @@ document.getElementById('editForm')?.addEventListener('submit', async e => {
     loadBookmarks(true);
 });
 
+// Place buttons of the edit dialog: they act at once and leave the dialog open,
+// so a link can move several steps
+document.getElementById('editModal')?.addEventListener('click', async e => {
+    const btn = e.target.closest('[data-bm-step]');
+    if (!btn) return;
+    const b = findBookmark(document.getElementById('edit_id').value);
+    if (!b) return;
+    btn.disabled = true;
+    const data = await reorder('bookmark', b.folderPath, [String(b.id)], { step: btn.dataset.bmStep });
+    if (data && !data.switched) showAlert('Moved', 'success', 1500);
+    btn.disabled = false;
+});
+
 document.getElementById('importForm')?.addEventListener('submit', async e => {
     e.preventDefault(); toggleLoading(true);
     const fd = new FormData(); fd.append('importFile', document.getElementById('importFile').files[0]);
@@ -920,16 +1003,47 @@ sidebarResizer.addEventListener('keydown', e => {
 });
 
 let searchTimeout;
-document.getElementById('searchInput').addEventListener('input', () => { clearTimeout(searchTimeout); searchTimeout = setTimeout(() => loadBookmarks(true), 300); });
+document.getElementById('searchInput').addEventListener('input', () => {
+    if (!isSearching()) viewSort = null; // the order chosen for the results ends with the search
+    clearTimeout(searchTimeout); searchTimeout = setTimeout(() => loadBookmarks(true), 300);
+});
 document.getElementById('filterCategory').addEventListener('change', () => loadBookmarks(true));
-// Sort order, kept in this browser only; restored before the first load
+
+// Sort order: every folder keeps its own on the server and the select shows
+// the current folder's. A folder with subfolders asks whether they follow.
+// Guests and searches only change the view.
 const sortSelect = document.getElementById('sortOrder');
-try {
-    const savedSort = localStorage.getItem('sortOrder');
-    if (savedSort && [...sortSelect.options].some(o => o.value === savedSort)) sortSelect.value = savedSort;
-} catch (e) {}
-sortSelect.addEventListener('change', () => {
-    try { localStorage.setItem('sortOrder', sortSelect.value); } catch (e) {}
+try { localStorage.removeItem('sortOrder'); } catch (e) {} // the global order of earlier versions
+
+function askSortScope(path, label) {
+    const node = folderTree.nodes.get(path) || folderTree.root;
+    document.getElementById('sortScopeTitle').textContent = `Sort “${baseName(path)}”: ${label}`;
+    document.getElementById('sortScopeText').textContent =
+        `Should its ${plural(countSubfolders(node), 'subfolder')} be sorted this way too? “This folder only” keeps the order each of them has now.`;
+    const el = document.getElementById('sortScopeModal');
+    return new Promise(resolve => {
+        let answer = null;
+        const onClick = e => {
+            const btn = e.target.closest('[data-sort-scope]');
+            if (btn) { answer = btn.dataset.sortScope; sortScopeModal.hide(); }
+        };
+        el.addEventListener('click', onClick);
+        el.addEventListener('hidden.bs.modal', () => { el.removeEventListener('click', onClick); resolve(answer); }, { once: true });
+        sortScopeModal.show();
+    });
+}
+
+sortSelect.addEventListener('change', async () => {
+    const mode = sortSelect.value;
+    if (!canEdit || isSearching()) { viewSort = mode; loadBookmarks(true); return; }
+    const node = folderTree.nodes.get(currentFolder) || folderTree.root;
+    let scope = 'folder';
+    if (node.children.length) {
+        scope = await askSortScope(currentFolder, sortSelect.selectedOptions[0].textContent);
+        if (!scope) { sortSelect.value = currentSort; return; }
+    }
+    const data = await api('folder_sort', { path: currentFolder, sort: mode, scope });
+    if (!data.success) { showAlert(data.error || 'Could not change the sort order.', 'danger'); sortSelect.value = currentSort; return; }
     loadBookmarks(true);
 });
 

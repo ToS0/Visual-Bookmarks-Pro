@@ -7,8 +7,8 @@ A self-hosted bookmark manager in plain PHP and SQLite with a single-page client
 # Layout
 - [index.php](index.php): login page, the markup of the whole app, all CSS in one `<style>` block, and the bookmarklet code
 - [app.js](app.js): all client logic, divided by `// --- … ---` comments into helpers, tree model, rendering, loading, navigation, delegated clicks, drag & drop, folder, bookmark and bulk actions, admin scanner and misc UI
-- [api.php](api.php): JSON API, one `action` parameter per request: `load`, `add`, `edit`, `delete`, `click`, `refresh`, `bulk`, `import`, `folder_create`, `folder_rename`, `folder_move`, `folder_delete`, `admin_list`, `admin_process`
-- [functions.php](functions.php): configuration (`$MASTER_PASSWORD`, `$VIEW_PASSWORD`), database setup and upgrades, folder helpers, the bookmark-file import parser, server-side fetching, previews and the favicon cache
+- [api.php](api.php): JSON API, one `action` parameter per request: `load`, `add`, `edit`, `delete`, `click`, `refresh`, `bulk`, `import`, `folder_create`, `folder_rename`, `folder_move`, `folder_delete`, `folder_sort`, `reorder`, `admin_list`, `admin_process`
+- [functions.php](functions.php): configuration (`$MASTER_PASSWORD`, `$VIEW_PASSWORD`), database setup and upgrades, folder helpers, the sort order per folder, the bookmark-file import parser, server-side fetching, previews and the favicon cache
 - [save.php](save.php): endpoint of the bookmarklet popup, protected by a per-installation token
 - [icon.php](icon.php): fetches and serves the icon of a host the server has not stored yet; stored icons are loaded as static files
 - [vendor/](vendor/): Bootstrap 5.3.0 and Bootstrap Icons 1.11.1 (MIT), served locally
@@ -18,9 +18,9 @@ A self-hosted bookmark manager in plain PHP and SQLite with a single-page client
 ---
 
 # Data model
-- `bookmarks`: `id`, `title`, `url`, `image`, `category` (the comma-separated tags), `views`, `added_at`, `folder`
-- `folders`: `id`, `name` (unique)
-- `settings`: `name`, `value`; holds random per-installation secrets created by `appSecret()`, currently `bookmarklet_token` and `icon_key`
+- `bookmarks`: `id`, `title`, `url`, `image`, `category` (the comma-separated tags), `views`, `added_at`, `folder`, `position` (place in the custom order of its folder, NULL if it never had one)
+- `folders`: `id`, `name` (unique), `sort` (sort mode, NULL: the same as the parent), `position` (place among its siblings, as for links)
+- `settings`: `name`, `value`; holds random per-installation secrets created by `appSecret()`, currently `bookmarklet_token` and `icon_key`, and `root_sort`, the sort mode of Home
 - `favicons`: `host` (primary key, lowercase), `file` (name in the icon folder, `''` for a host without an icon), `checked_at` (Unix time of the last fetch)
 - A folder is its full path with `/` as separator ("Music/Live/2024"), in `folders.name` and in `bookmarks.folder` alike, so a flat folder from an old database is a path with one segment. `/` is therefore not allowed inside a folder name. The root is stored as `Uncategorized` and shown as Home.
 - `ensureFolderPath()` creates missing ancestors, `repairFolderAncestors()` fills gaps when loading, `subtreeSql()` and `subtreeParams()` select a folder with everything below it, `moveFolder()` and `deleteFolder()` work on whole subtrees.
@@ -30,11 +30,25 @@ A self-hosted bookmark manager in plain PHP and SQLite with a single-page client
 
 ---
 
+# Sort order
+Every folder has its own sort mode, which orders its subfolders and its links: `custom` (the places set by drag and drop), `name` (A–Z), `views` and `date` (newest first, the default). Subfolders always come before the links. The sort select shows the mode of the current folder; `load` returns it as `sort`.
+- A folder without a mode of its own follows its parent, Home keeps its mode in `settings`. `folderOrder()` walks the tree once: the mode comes down from the parent, the totals for sorting folders go up (by views the clicks of the whole subtree, by date its newest link, name breaks ties). It returns the mode of every folder and its subfolders in display order; `load` sends the folders in tree order, so [app.js](app.js) does not sort them, and the tree, the folder cards, the strips and the move dialog all follow it.
+- `folder_sort` sets the mode of a folder. A folder with subfolders asks first: "Subfolders too" (`scope=subtree`) clears the mode of every folder below, so they follow; "This folder only" gives the direct subfolders that followed it the mode they had, so their order stays.
+- `reorder` moves links (ids) or subfolders (raw paths) of a folder before or after another one, or one step (`first`, `up`, `down`, `last`). The server takes the whole folder in the order shown, puts the moved items back as one block and numbers all of them anew, so it works with pages that are only partly loaded. A folder in another mode switches to `custom`, starting from the order it was shown in, and its subfolders keep their mode.
+- Switching to `custom` with the select keeps the places of an earlier custom order; what never had a place comes first, in the order shown so far (`fillPositions()`).
+- Whatever arrives in a folder (new link, bookmarklet, bulk move, edit, moved or new folder) goes to its start if it keeps a custom order, else loses its place (`placeInFolder()`). A folder moved to another parent keeps its mode, also one it only had from its old parent.
+- Sorting by name ignores case and accents (ä = a, ß = ss) and puts numbers in natural order (`nameCompare()`), in SQL through the collation `NAMES`. From PHP 8.4 the connection is a `Pdo\Sqlite`, whose `createCollation()` registers it [10](https://raw.githubusercontent.com/php/php-src/PHP-8.4/UPGRADING); `PDO::sqliteCreateCollation()` is deprecated as of PHP 8.5 [9](https://raw.githubusercontent.com/php/php-src/PHP-8.5/UPGRADING), and its notice would end up inside the JSON responses, so it is only called before 8.4.
+- A search runs over all folders, which share no custom order: there `custom` becomes `name` and the option is disabled. Guests and searches may choose a mode for the view (`sort` parameter of `load`), which is not stored and ends when the folder or the search changes.
+
+
+---
+
 # Import
 `importBookmarkHtml()` reads the Netscape bookmark format that Firefox, Chrome, Edge and Safari export, in one transaction:
 - The folders of the file are recreated below `Imported` (`IMPORT_FOLDER`). The browser's own root folders, marked with `PERSONAL_TOOLBAR_FOLDER` or `UNFILED_BOOKMARKS_FOLDER` [3](https://hg.mozilla.org/mozilla-central/raw-file/tip/toolkit/components/places/BookmarkHTMLUtils.sys.mjs), add no level. Empty folders are created too, a `/` in a folder name becomes `-`, and a folder without a name is called `Unnamed`.
 - Links whose URL is already saved or appeared earlier in the file are skipped, and so are links without http or https; the result counts both.
 - `ADD_DATE` becomes `added_at`, also when an exporter writes milliseconds or microseconds, and the Firefox attribute `TAGS` becomes the tags [4](https://hg.mozilla.org/mozilla-central/raw-file/tip/toolkit/components/places/BookmarkHTMLUtils.sys.mjs). Titles and tags are escaped exactly once.
+- In a folder with a custom order the new folders and links go to its start, in the order of the file.
 - The import does not touch the network: links arrive without a preview, and the admin scanner fetches previews later. After an import that added links the client opens the import folder.
 
 
@@ -79,17 +93,18 @@ Every server-side request goes through `fetchRemote()`:
 - Only raster images are stored, recognised by their content (`imageExtension()`: JPEG, PNG, GIF, WebP, AVIF, ICO). SVG is refused as preview and as icon, because opened directly from this origin it could run scripts. When a new attempt fails, `refreshPreview()` keeps an existing local image but never a remote URL; remote URLs stored by older versions are never shown (`isLocalImage()` in the client) and are replaced by the admin scanner.
 - The admin scanner (`admin_list`, then `admin_process` per link) fetches each page once, refreshes its preview and stores the icon of a host that has none stored yet. Online means an answer with a status below 400 (`fetchPageMeta()`), so sites that block server requests show up as offline.
 - `folderPreviews()` picks up to four links for the mosaic of each folder card, in turn from each branch below the folder (its own links and each subfolder with everything inside), the branch with the newest link first; within a branch links with a local image come first, then the newest. `load` returns them as `folder_previews` for the first page of a folder without a search.
-- `folderLinks()` picks the first 30 links of each subfolder's whole subtree for the folder rows of the list view, all its folders taken together, in the sort order of `bookmarkOrderSql()`: newest, most visited or by tag, as the sort select says. Every link names its `folder`. `load` returns them as `folder_links` under the same conditions.
+- `folderLinks()` picks the first 30 links of each subfolder's whole subtree for the folder rows of the list view, in the mode of that subfolder: by views, date or name all its folders are sorted together; in a custom order its own links come first, then those of each of its subfolders in turn, each in its own mode. Every link names its `folder`. `load` returns them as `folder_links` under the same conditions.
 
 
 ---
 
 # Client state
 - The current folder lives in the URL fragment, so reload and the back button work. Opening a folder by click (`navToFolder()`) starts at the top of the page; back and forward leave scrolling to the browser.
-- Kept in `localStorage`: `treeOpen` (open tree folders), `appLayout` (grid or list), `sidebarWidth` (200 to 560 px), `sortOrder` (restored only if it matches an option). Wrap new accesses in `try`/`catch`, storage can be unavailable.
+- Kept in `localStorage`: `treeOpen` (open tree folders), `appLayout` (grid or list), `sidebarWidth` (200 to 560 px). Wrap new accesses in `try`/`catch`, storage can be unavailable. The global `sortOrder` of earlier versions is removed on load; the sort order lives on the server.
 - Breakpoint 992 px (Bootstrap `lg`): above it the tree is a sticky, resizable sidebar; below it an offcanvas panel.
 - Folder mosaics are muted only inside `@media (hover: hover)`, so touch devices show them in full colour.
-- Firefox for Android has no HTML5 drag and drop [7](https://github.com/Fyrd/caniuse/blob/main/features-json/dragndrop.json), so every move must also work without it: through the folder menu, the bulk bar or the edit dialog.
+- Firefox for Android has no HTML5 drag and drop [7](https://github.com/Fyrd/caniuse/blob/main/features-json/dragndrop.json), so every move must also work without it: through the folder menu, the bulk bar or the edit dialog. That includes places in a custom order: the menu of a folder card and the edit dialog of a link have buttons for start, one earlier, one later and end.
+- Drag and drop changes places only among the cards of the current folder and not in search results (`placeFor()`): a link before or after a link card, a folder before or after a folder card. Cards side by side split left and right, rows of the list view top and bottom, and a line in the gap (`.drop-before`, `.drop-after`) shows where it lands. On a folder card only the outer quarters change places; its middle still moves into the folder, and so do drops on tree rows and the path bar. Links of the folder rows only move into folders. After a change the client reloads as many links as were shown (`keepCount`), so the page keeps its length.
 - The layout class `list-view-active` sits on both `#folderGrid` and `#bookmarkGrid`. In the list view a folder card becomes a row whose `.folder-peek` strip shows chips (`folderPeekHtml()`, at most 40): first its direct subfolders, then, after the space that `.peek-group-end` adds, the links `folderLinks()` picked from the whole subtree, so a link deep down comes first when it is the newest or the most visited. Subfolder chips open the folder; link chips are real `<a>` elements with `noopener noreferrer` whose tooltip also names their folder, and their click or middle click only counts the visit. The closing "+N more" counts the direct subfolders and the links of the subtree that are not shown. The name column is as wide as the widest name or count line among the rows (`--folder-name-width`, at most 16rem), so the strips line up right after it. From 576 px the strip wraps onto two lines, and `layoutPeeks()` hides the chips beyond them and counts them; it runs after rendering, on a layout switch and, one frame later, when the width of `#folderGrid` changes. Below 576 px the strip is one line to swipe through, with a fade at each edge where more follows. In the grid the strip is hidden, so its icons are not loaded; a missing icon becomes the link symbol.
 
 
@@ -120,3 +135,5 @@ Write commit messages in English with an imperative subject line and a body that
 6. [PHP.Watch: curl_close and curl_share_close deprecated in PHP 8.5](https://php.watch/versions/8.5/curl_close-curl_share_close-deprecated)
 7. [caniuse data on drag and drop, Firefox for Android without support](https://github.com/Fyrd/caniuse/blob/main/features-json/dragndrop.json)
 8. [nginx core module, directive etag: automatic ETag for static resources, default on](https://nginx.org/en/docs/http/ngx_http_core_module.html#etag)
+9. [php-src UPGRADING for PHP 8.5: PDO::sqliteCreateCollation() deprecated in favour of Pdo\Sqlite::createCollation()](https://raw.githubusercontent.com/php/php-src/PHP-8.5/UPGRADING)
+10. [php-src UPGRADING for PHP 8.4: driver-specific PDO subclasses such as Pdo\Sqlite, created by PDO::connect() or their constructor](https://raw.githubusercontent.com/php/php-src/PHP-8.4/UPGRADING)

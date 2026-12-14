@@ -190,6 +190,15 @@ $bookmarkletCode = "javascript:(function(){window.open('{$baseUrl}/save.php?toke
         /* Drag & drop */
         .drag-over { border: 2px dashed var(--bs-primary) !important; background-color: var(--bs-primary-bg-subtle) !important; }
         .is-dragging { opacity: .4; }
+        /* Where a moved card lands: a line in the gap before or after it, upright
+           in the grid, across in the list */
+        .drop-before, .drop-after { position: relative; }
+        .drop-before::after, .drop-after::after { content: ''; position: absolute; z-index: 5; pointer-events: none; border-radius: 2px; background: var(--bs-primary); top: 0; bottom: 0; width: 4px; }
+        .drop-before::after { left: -2px; }
+        .drop-after::after { right: -2px; }
+        .list-view-active .drop-before::after, .list-view-active .drop-after::after { left: calc(var(--bs-gutter-x) * .5); right: calc(var(--bs-gutter-x) * .5); width: auto; height: 4px; }
+        .list-view-active .drop-before::after { top: calc(var(--bs-gutter-y) * -.5 - 2px); bottom: auto; }
+        .list-view-active .drop-after::after { top: calc(100% + var(--bs-gutter-y) * .5 - 2px); bottom: auto; }
         .crumb { border: 2px dashed transparent; border-radius: 8px; padding: 2px 8px; text-decoration: none; cursor: pointer; }
         .crumb:hover { background: var(--bs-secondary-bg); }
         .breadcrumb { align-items: center; margin: 0; }
@@ -322,10 +331,11 @@ $bookmarkletCode = "javascript:(function(){window.open('{$baseUrl}/save.php?toke
             </div>
             <div class="input-group input-group-sm shadow-sm" style="max-width: 150px;">
                 <span class="input-group-text bg-body border-end-0 text-muted"><i class="bi bi-sort-down"></i></span>
-                <select id="sortOrder" class="form-select bg-body border-start-0 shadow-none">
-                    <option value="date">Newest</option>
+                <select id="sortOrder" class="form-select bg-body border-start-0 shadow-none" title="Sort order of this folder">
+                    <option value="custom">Custom</option>
+                    <option value="name">A–Z</option>
                     <option value="views">Most Views</option>
-                    <option value="category">Category</option>
+                    <option value="date">Newest</option>
                 </select>
             </div>
         </div>
@@ -453,9 +463,31 @@ $bookmarkletCode = "javascript:(function(){window.open('{$baseUrl}/save.php?toke
                 <div class="col-6"><label class="form-label fw-medium text-muted small">Folder</label><input type="text" id="edit_folder" class="form-control bg-body-tertiary border-0 shadow-none" list="dynamicFolders" placeholder="Top level"></div>
                 <div class="col-6"><label class="form-label fw-medium text-muted small">Tags</label><input type="text" id="edit_cat" class="form-control bg-body-tertiary border-0 shadow-none" list="dynamicCategories"></div>
             </div>
+            <!-- Moves right away, also where drag and drop is missing (Firefox for Android) -->
+            <div class="d-flex align-items-center gap-1 mt-3">
+                <span class="small text-muted fw-medium me-auto">Place in folder</span>
+                <button type="button" class="btn btn-sm btn-light border" data-bm-step="first" title="Move to start"><i class="bi bi-chevron-bar-left"></i></button>
+                <button type="button" class="btn btn-sm btn-light border" data-bm-step="up" title="Move one earlier"><i class="bi bi-chevron-left"></i></button>
+                <button type="button" class="btn btn-sm btn-light border" data-bm-step="down" title="Move one later"><i class="bi bi-chevron-right"></i></button>
+                <button type="button" class="btn btn-sm btn-light border" data-bm-step="last" title="Move to end"><i class="bi bi-chevron-bar-right"></i></button>
+            </div>
           </div>
           <div class="modal-footer bg-body-tertiary border-top-0"><button type="button" class="btn btn-light border shadow-sm" data-bs-dismiss="modal">Cancel</button><button type="submit" class="btn btn-primary fw-bold shadow-sm">Save Changes</button></div>
       </form>
+    </div>
+  </div>
+</div>
+
+<!-- Sort order of a folder with subfolders: for them too? -->
+<div class="modal fade" id="sortScopeModal" tabindex="-1">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header bg-body-tertiary border-bottom-0"><h5 class="modal-title fw-bold text-truncate"><i class="bi bi-sort-down text-primary me-2"></i><span id="sortScopeTitle">Sort order</span></h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+      <div class="modal-body p-4"><p class="m-0" id="sortScopeText"></p></div>
+      <div class="modal-footer bg-body-tertiary border-top-0">
+        <button type="button" class="btn btn-light border shadow-sm" data-sort-scope="folder">This folder only</button>
+        <button type="button" class="btn btn-primary fw-bold shadow-sm" data-sort-scope="subtree">Subfolders too</button>
+      </div>
     </div>
   </div>
 </div>

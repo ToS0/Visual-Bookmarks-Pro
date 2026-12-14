@@ -50,8 +50,13 @@ function sendPrivacyHeaders() {
         . "img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'");
 }
 
-$pdo = new PDO('sqlite:' . $dbFile);
+// From PHP 8.4 on the SQLite connection is a Pdo\Sqlite, whose createCollation()
+// replaces PDO::sqliteCreateCollation(); 8.5 deprecates the old name, and the
+// notice would end up inside the JSON responses.
+$pdo = class_exists('Pdo\Sqlite') ? new Pdo\Sqlite('sqlite:' . $dbFile) : new PDO('sqlite:' . $dbFile);
 $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+if ($pdo instanceof Pdo\Sqlite) $pdo->createCollation('NAMES', 'nameCompare');
+else $pdo->sqliteCreateCollation('NAMES', 'nameCompare');
 
 // Base bookmarks table
 $pdo->exec("CREATE TABLE IF NOT EXISTS bookmarks (
@@ -76,6 +81,13 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS folders (
 
 // Migrate any existing folders into the new table
 $pdo->exec("INSERT OR IGNORE INTO folders (name) SELECT DISTINCT folder FROM bookmarks WHERE folder != '' AND folder != 'Uncategorized'");
+
+// Order inside a folder, see folderOrder(): folders.sort is the sort mode of a
+// folder (NULL: the same as its parent), position the place of a link or
+// folder in the custom order of the folder it is in (NULL: never placed).
+try { $pdo->exec("ALTER TABLE folders ADD COLUMN sort TEXT"); } catch (Exception $e) {}
+try { $pdo->exec("ALTER TABLE folders ADD COLUMN position INTEGER"); } catch (Exception $e) {}
+try { $pdo->exec("ALTER TABLE bookmarks ADD COLUMN position INTEGER"); } catch (Exception $e) {}
 
 $pdo->exec("CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT)");
 
@@ -152,6 +164,7 @@ function ensureFolderPath(PDO $pdo, $path) {
     foreach (explode('/', $path) as $segment) {
         $prefix = $prefix === '' ? $segment : "$prefix/$segment";
         $stmt->execute([$prefix]);
+        if ($stmt->rowCount()) placeInFolder($pdo, 'folders', parentFolderPath($prefix), [$prefix]);
     }
 }
 
@@ -195,13 +208,20 @@ function moveFolder(PDO $pdo, $old, $new) {
     $taken = $pdo->prepare("SELECT 1 FROM folders WHERE " . subtreeSql('name') . " LIMIT 1");
     $taken->execute(subtreeParams($new));
     if ($taken->fetchColumn()) return 'A folder with this name already exists there.';
+    // A folder moved elsewhere keeps its sort mode, also one it had from its old parent
+    $newParent = parentFolderPath($new);
+    $keepSort = parentFolderPath($old) !== $newParent ? effectiveSort($pdo, $old) : null;
 
     $pdo->beginTransaction();
     try {
-        ensureFolderPath($pdo, parentFolderPath($new));
+        ensureFolderPath($pdo, $newParent);
         $params = array_merge([$new, $old], subtreeParams($old));
         $pdo->prepare("UPDATE folders SET name = ? || substr(name, length(?) + 1) WHERE " . subtreeSql('name'))->execute($params);
         $pdo->prepare("UPDATE bookmarks SET folder = ? || substr(folder, length(?) + 1) WHERE " . subtreeSql('folder'))->execute($params);
+        if ($keepSort !== null) {
+            $pdo->prepare("UPDATE folders SET sort = ? WHERE name = ? AND sort IS NULL")->execute([$keepSort, $new]);
+            placeInFolder($pdo, 'folders', $newParent, [$new]);
+        }
         $pdo->commit();
     } catch (Exception $e) {
         $pdo->rollBack();
@@ -230,6 +250,281 @@ function deleteFolder(PDO $pdo, $path) {
     }
     foreach ($images as $image) deleteScreenshot($image);
     return ['bookmarks' => $delBookmarks->rowCount(), 'folders' => $delFolders->rowCount()];
+}
+
+// --- Sort order per folder ---
+// Every folder has a sort mode for its subfolders and links: custom (the
+// positions set by drag and drop), name, views or date (newest first). A
+// folder without a mode of its own (folders.sort NULL) follows its parent;
+// Home keeps its mode in settings (root_sort). Subfolders always come before
+// the links.
+const SORT_MODES = ['custom', 'name', 'views', 'date'];
+const DEFAULT_SORT = 'date';
+
+// Comparison for sorting by name, also the SQLite collation NAMES: entities
+// decoded, case and accents ignored (ä = a, ß = ss), numbers in natural order.
+const NAME_FOLD = [
+    'ä' => 'a', 'ö' => 'o', 'ü' => 'u', 'Ä' => 'a', 'Ö' => 'o', 'Ü' => 'u', 'ß' => 'ss',
+    'à' => 'a', 'á' => 'a', 'â' => 'a', 'ã' => 'a', 'å' => 'a', 'À' => 'a', 'Á' => 'a', 'Â' => 'a', 'Ã' => 'a', 'Å' => 'a',
+    'æ' => 'ae', 'Æ' => 'ae', 'ç' => 'c', 'Ç' => 'c', 'ñ' => 'n', 'Ñ' => 'n', 'œ' => 'oe', 'Œ' => 'oe',
+    'è' => 'e', 'é' => 'e', 'ê' => 'e', 'ë' => 'e', 'È' => 'e', 'É' => 'e', 'Ê' => 'e', 'Ë' => 'e',
+    'ì' => 'i', 'í' => 'i', 'î' => 'i', 'ï' => 'i', 'Ì' => 'i', 'Í' => 'i', 'Î' => 'i', 'Ï' => 'i',
+    'ò' => 'o', 'ó' => 'o', 'ô' => 'o', 'õ' => 'o', 'ø' => 'o', 'Ò' => 'o', 'Ó' => 'o', 'Ô' => 'o', 'Õ' => 'o', 'Ø' => 'o',
+    'ù' => 'u', 'ú' => 'u', 'û' => 'u', 'Ù' => 'u', 'Ú' => 'u', 'Û' => 'u', 'ý' => 'y', 'ÿ' => 'y', 'Ý' => 'y',
+];
+function nameCompare($a, $b): int {
+    $key = fn($s) => strtolower(strtr(html_entity_decode((string)$s, ENT_QUOTES | ENT_HTML5, 'UTF-8'), NAME_FOLD));
+    return strnatcmp($key($a), $key($b));
+}
+
+function validSort($mode) { return in_array($mode, SORT_MODES, true) ? $mode : null; }
+
+function rootSort(PDO $pdo) {
+    $stmt = $pdo->prepare("SELECT value FROM settings WHERE name = 'root_sort'");
+    $stmt->execute();
+    return validSort($stmt->fetchColumn()) ?? DEFAULT_SORT;
+}
+
+function storeSort(PDO $pdo, $path, $mode) {
+    if ($path === ROOT_FOLDER) $pdo->prepare("INSERT OR REPLACE INTO settings (name, value) VALUES ('root_sort', ?)")->execute([$mode]);
+    else $pdo->prepare("UPDATE folders SET sort = ? WHERE name = ?")->execute([$mode, $path]);
+}
+
+// Mode a folder sorts by: its own, else the nearest one above it.
+function effectiveSort(PDO $pdo, $path) {
+    $stmt = $pdo->prepare("SELECT sort FROM folders WHERE name = ?");
+    for ($p = (string)$path; $p !== ROOT_FOLDER; $p = parentFolderPath($p)) {
+        $stmt->execute([$p]);
+        if ($mode = validSort($stmt->fetchColumn())) return $mode;
+    }
+    return rootSort($pdo);
+}
+
+// SQL conditions with their parameters: the links directly in a folder, the
+// folders directly inside it, and every folder below it.
+function directLinksSql($folder) {
+    return $folder === ROOT_FOLDER ? ["(folder = ? OR folder = '' OR folder IS NULL)", [ROOT_FOLDER]] : ['folder = ?', [$folder]];
+}
+function childFoldersSql($parent) {
+    return $parent === ROOT_FOLDER ? ["instr(name, '/') = 0", []]
+        : ["substr(name, 1, length(?) + 1) = ? || '/' AND instr(substr(name, length(?) + 2), '/') = 0", [$parent, $parent, $parent]];
+}
+function belowFolderSql($parent) {
+    return $parent === ROOT_FOLDER ? ['1 = 1', []] : ["substr(name, 1, length(?) + 1) = ? || '/'", [$parent, $parent]];
+}
+
+// Stored folder of a link; old rows may have '' or NULL for Home.
+function linkFolder($folder) { $folder = (string)$folder; return $folder === '' ? ROOT_FOLDER : $folder; }
+
+// ORDER BY clause for the links of a folder. In the custom order links that
+// were never placed come first, so new links show up at the start.
+function bookmarkOrderSql($mode) {
+    return match ($mode) {
+        'custom' => 'position IS NOT NULL, position, added_at DESC, id DESC',
+        'name' => 'title COLLATE NAMES, id',
+        'views' => 'views DESC, added_at DESC, id DESC',
+        default => 'added_at DESC, id DESC',
+    };
+}
+
+// The same order in PHP, for link rows with id, title, views, added_at and position.
+function linkComparator($mode) {
+    $date = fn($a, $b) => [$b['added_at'], (int)$b['id']] <=> [$a['added_at'], (int)$a['id']];
+    return match ($mode) {
+        'custom' => fn($a, $b) => [$a['position'] !== null, $a['position']] <=> [$b['position'] !== null, $b['position']] ?: $date($a, $b),
+        'name' => fn($a, $b) => nameCompare($a['title'], $b['title']) ?: (int)$a['id'] <=> (int)$b['id'],
+        'views' => fn($a, $b) => (int)$b['views'] <=> (int)$a['views'] ?: $date($a, $b),
+        default => $date,
+    };
+}
+
+// Subfolders in the order of a mode: views and date go by the whole subtree
+// (its clicks together, its newest link), name breaks ties.
+function sortFolderNames(array $names, $mode, array $info) {
+    $byName = fn($a, $b) => nameCompare(folderBaseName($a), folderBaseName($b));
+    usort($names, match ($mode) {
+        'custom' => fn($a, $b) => [$info[$a]['position'] !== null, $info[$a]['position']] <=> [$info[$b]['position'] !== null, $info[$b]['position']] ?: $byName($a, $b),
+        'views' => fn($a, $b) => $info[$b]['views'] <=> $info[$a]['views'] ?: $byName($a, $b),
+        'date' => fn($a, $b) => strcmp($info[$b]['newest'], $info[$a]['newest']) ?: $byName($a, $b),
+        default => $byName,
+    });
+    return $names;
+}
+
+// Every folder with its mode and its subfolders in display order:
+// modes: stored path (and ROOT_FOLDER) => mode it is shown in,
+// children: path => direct subfolders in order,
+// info: path => position, count (links directly inside), views and newest
+// (both for the whole subtree).
+// $override shows single folders in another mode for this request only
+// (guests, searches); their subfolders still follow the stored mode.
+function folderOrder(PDO $pdo, array $override = []) {
+    $info = [ROOT_FOLDER => ['sort' => rootSort($pdo), 'position' => null, 'count' => 0, 'views' => 0, 'newest' => '']];
+    $children = [];
+    $rows = $pdo->query("SELECT f.name, f.sort, f.position, COUNT(b.id) AS count, COALESCE(SUM(b.views), 0) AS views, COALESCE(MAX(b.added_at), '') AS newest
+        FROM folders f LEFT JOIN bookmarks b ON b.folder = f.name GROUP BY f.name")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($rows as $r) {
+        $name = (string)$r['name'];
+        if ($name === '' || $name === ROOT_FOLDER) continue;
+        $info[$name] = ['sort' => validSort($r['sort']), 'position' => $r['position'] === null ? null : (int)$r['position'],
+            'count' => (int)$r['count'], 'views' => (int)$r['views'], 'newest' => (string)$r['newest']];
+        $children[parentFolderPath($name)][] = $name;
+    }
+    $modes = [];
+    // Depth first: the mode comes down from the parent, the totals go up
+    $walk = function ($path, $inherited) use (&$walk, &$info, &$children, &$modes, $override) {
+        $own = $info[$path]['sort'] ?? $inherited;
+        $modes[$path] = $override[$path] ?? $own;
+        foreach ($children[$path] ?? [] as $c) {
+            $walk($c, $own);
+            $info[$path]['views'] += $info[$c]['views'];
+            $info[$path]['newest'] = max($info[$path]['newest'], $info[$c]['newest']);
+        }
+        if (isset($children[$path])) $children[$path] = sortFolderNames($children[$path], $modes[$path], $info);
+    };
+    $walk(ROOT_FOLDER, DEFAULT_SORT);
+    return ['modes' => $modes, 'children' => $children, 'info' => $info];
+}
+
+// All folders in tree order (each followed by its subfolders) with the number
+// of links directly inside, as load returns them.
+function folderList(array $order) {
+    $out = [];
+    $walk = function ($path) use (&$walk, &$out, $order) {
+        foreach ($order['children'][$path] ?? [] as $c) {
+            $out[] = ['name' => $c, 'count' => $order['info'][$c]['count']];
+            $walk($c);
+        }
+    };
+    $walk(ROOT_FOLDER);
+    return $out;
+}
+
+// Ids of the links directly in a folder, in the order of a mode.
+function folderLinkIds(PDO $pdo, $folder, $mode) {
+    [$cond, $params] = directLinksSql($folder);
+    $stmt = $pdo->prepare("SELECT id FROM bookmarks WHERE $cond ORDER BY " . bookmarkOrderSql($mode));
+    $stmt->execute($params);
+    return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+}
+
+// Numbers links (ids) or folders (stored paths) 0, 1, 2 … in the given order.
+function storePositions(PDO $pdo, $table, array $keys) {
+    $stmt = $pdo->prepare($table === 'folders' ? "UPDATE folders SET position = ? WHERE name = ?" : "UPDATE bookmarks SET position = ? WHERE id = ?");
+    foreach (array_values($keys) as $i => $key) $stmt->execute([$i, $key]);
+}
+
+// Links (ids) or folders (stored paths) that just arrived in a folder: at its
+// start in the given order if it keeps a custom order, else without a place.
+function placeInFolder(PDO $pdo, $table, $folder, array $keys) {
+    $set = $pdo->prepare($table === 'folders' ? "UPDATE folders SET position = ? WHERE name = ?" : "UPDATE bookmarks SET position = ? WHERE id = ?");
+    foreach ($keys as $key) $set->execute([null, $key]);
+    if (!$keys || effectiveSort($pdo, $folder) !== 'custom') return;
+    [$cond, $params] = $table === 'folders' ? childFoldersSql($folder) : directLinksSql($folder);
+    $min = $pdo->prepare("SELECT COALESCE(MIN(position), 0) FROM $table WHERE $cond");
+    $min->execute($params);
+    $start = (int)$min->fetchColumn() - count($keys);
+    foreach (array_values($keys) as $i => $key) $set->execute([$start + $i, $key]);
+}
+
+// First custom order of a folder: what never had a place comes first, in the
+// order shown so far, then what kept its place from an earlier custom order.
+function fillPositions(PDO $pdo, $folder, $oldMode, array $order) {
+    [$cond, $params] = directLinksSql($folder);
+    $stmt = $pdo->prepare("SELECT id FROM bookmarks WHERE $cond ORDER BY position IS NOT NULL, position, " . bookmarkOrderSql($oldMode));
+    $stmt->execute($params);
+    storePositions($pdo, 'bookmarks', array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN)));
+    $names = $order['children'][$folder] ?? []; // already in the old order
+    $pos = fn($n) => [$order['info'][$n]['position'] !== null, $order['info'][$n]['position'] ?? 0];
+    usort($names, fn($a, $b) => $pos($a) <=> $pos($b)); // stable since PHP 8.0
+    storePositions($pdo, 'folders', $names);
+}
+
+// Sets the mode of a folder; with $subtree every folder below follows it from
+// now on, else its subfolders keep the order they are shown in.
+function setFolderSort(PDO $pdo, $path, $mode, $subtree) {
+    $order = folderOrder($pdo);
+    $old = $order['modes'][$path] ?? null;
+    if ($old === null) return 'Folder not found.';
+    $pdo->beginTransaction();
+    try {
+        $changed = [$path];
+        if ($subtree) {
+            [$cond, $params] = belowFolderSql($path);
+            $stmt = $pdo->prepare("SELECT name FROM folders WHERE $cond");
+            $stmt->execute($params);
+            $changed = array_merge($changed, $stmt->fetchAll(PDO::FETCH_COLUMN));
+            $pdo->prepare("UPDATE folders SET sort = NULL WHERE $cond")->execute($params);
+        } elseif ($old !== $mode) {
+            [$cond, $params] = childFoldersSql($path);
+            $pdo->prepare("UPDATE folders SET sort = ? WHERE sort IS NULL AND $cond")->execute(array_merge([$old], $params));
+        }
+        storeSort($pdo, $path, $mode);
+        if ($mode === 'custom') {
+            foreach ($changed as $f) {
+                $was = $order['modes'][(string)$f] ?? 'custom';
+                if ($was !== 'custom') fillPositions($pdo, (string)$f, $was, $order);
+            }
+        }
+        $pdo->commit();
+    } catch (Exception $e) {
+        $pdo->rollBack();
+        return 'Database error.';
+    }
+    return null;
+}
+
+// $list with the items $keys taken out and put back as one block: before or
+// after an item, or one step (first, up, down, last). null if the target is unknown.
+function moveBlock(array $list, array $keys, array $where) {
+    $rest = array_values(array_filter($list, fn($k) => !in_array($k, $keys, true)));
+    if (isset($where['before']) || isset($where['after'])) {
+        $anchor = $where['before'] ?? $where['after'];
+        $i = array_search($anchor, $rest, true);
+        if ($i === false) return in_array($anchor, $keys, true) ? $list : null; // dropped onto itself
+        if (isset($where['after'])) $i++;
+    } else {
+        $first = array_search($keys[0], $list, true);
+        $ahead = count(array_filter(array_slice($list, 0, $first), fn($k) => !in_array($k, $keys, true)));
+        $i = match ($where['step'] ?? '') {
+            'first' => 0, 'up' => max(0, $ahead - 1), 'down' => min(count($rest), $ahead + 1), 'last' => count($rest), default => null,
+        };
+        if ($i === null) return null;
+    }
+    array_splice($rest, $i, 0, $keys);
+    return $rest;
+}
+
+// Moves links (ids) or subfolders (stored paths) of a folder to another place
+// in it. A folder in another mode switches to custom, starting from the order
+// it was shown in, and its subfolders keep their mode.
+function reorderItems(PDO $pdo, $folder, $type, array $keys, array $where) {
+    $order = folderOrder($pdo);
+    $mode = $order['modes'][$folder] ?? null;
+    if ($mode === null) return ['error' => 'Folder not found.'];
+    $links = folderLinkIds($pdo, $folder, $mode);
+    $folders = $order['children'][$folder] ?? [];
+    $list = $type === 'folder' ? $folders : $links;
+    $keys = array_values(array_filter($list, fn($k) => in_array($k, $keys, true))); // as they are shown
+    if (!$keys) return ['error' => 'Nothing to move.'];
+    $list = moveBlock($list, $keys, $where);
+    if ($list === null) return ['error' => 'Invalid position.'];
+    if ($type === 'folder') $folders = $list; else $links = $list;
+    $pdo->beginTransaction();
+    try {
+        storePositions($pdo, 'bookmarks', $links);
+        storePositions($pdo, 'folders', $folders);
+        if ($mode !== 'custom') {
+            [$cond, $params] = childFoldersSql($folder);
+            $pdo->prepare("UPDATE folders SET sort = ? WHERE sort IS NULL AND $cond")->execute(array_merge([$mode], $params));
+            storeSort($pdo, $folder, 'custom');
+        }
+        $pdo->commit();
+    } catch (Exception $e) {
+        $pdo->rollBack();
+        return ['error' => 'Database error.'];
+    }
+    return ['switched' => $mode !== 'custom'];
 }
 
 // --- Import of browser bookmark files (Netscape bookmark format) ---
@@ -291,6 +586,8 @@ function importBookmarkHtml(PDO $pdo, $html, $baseFolder = IMPORT_FOLDER) {
 
     $known = array_fill_keys($pdo->query("SELECT url FROM bookmarks")->fetchAll(PDO::FETCH_COLUMN), true);
     $foldersBefore = (int)$pdo->query("SELECT COUNT(*) FROM folders")->fetchColumn();
+    $lastLink = (int)$pdo->query("SELECT COALESCE(MAX(id), 0) FROM bookmarks")->fetchColumn();
+    $lastFolder = (int)$pdo->query("SELECT COALESCE(MAX(id), 0) FROM folders")->fetchColumn();
     $insert = $pdo->prepare("INSERT INTO bookmarks (title, url, image, category, folder, added_at) VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))");
     $stats = ['imported' => 0, 'duplicates' => 0, 'invalid' => 0, 'folders' => 0];
     $stack = [];     // one entry per open list: escaped folder name, or '' for lists that add no level
@@ -330,6 +627,18 @@ function importBookmarkHtml(PDO $pdo, $html, $baseFolder = IMPORT_FOLDER) {
                 ensureFolderPath($pdo, $pathOf($stack));
             }
         }
+        // New folders and links keep the order of the file, at the start of
+        // each folder that keeps a custom order
+        $groups = [];
+        $stmt = $pdo->prepare("SELECT name FROM folders WHERE id > ? ORDER BY id");
+        $stmt->execute([$lastFolder]);
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $name) $groups[parentFolderPath((string)$name)][] = (string)$name;
+        foreach ($groups as $parent => $names) placeInFolder($pdo, 'folders', (string)$parent, $names);
+        $groups = [];
+        $stmt = $pdo->prepare("SELECT id, folder FROM bookmarks WHERE id > ? ORDER BY id");
+        $stmt->execute([$lastLink]);
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) $groups[linkFolder($row['folder'])][] = (int)$row['id'];
+        foreach ($groups as $folder => $ids) placeInFolder($pdo, 'bookmarks', (string)$folder, $ids);
         $pdo->commit();
     } catch (Exception $e) {
         $pdo->rollBack();
@@ -583,37 +892,52 @@ function folderPreviews(PDO $pdo, $parent, $max = 4) {
     return $previews;
 }
 
-// ORDER BY clause for the sort order chosen in the interface.
-function bookmarkOrderSql($sort) {
-    if ($sort === 'views') return 'views DESC, added_at DESC';
-    if ($sort === 'category') return 'category ASC, added_at DESC';
-    return 'added_at DESC';
-}
-
 // Links for the folder rows of the list view: for each direct subfolder of
-// $parent the first $max links of its whole subtree, all its folders taken
-// together, in the chosen sort order (newest, most visited, by tag). The row
-// shows them after its subfolders. Keyed by stored subfolder path; every
-// link names the folder it is in.
-function folderLinks(PDO $pdo, $parent, $sort, $max = 30) {
-    $order = bookmarkOrderSql($sort);
+// $parent the first $max links of its whole subtree, in the subfolder's mode.
+// In views, date or name order the links of all its folders are sorted
+// together; in a custom order its own links come first, then those of each
+// subfolder in turn, each in its own mode. The row shows them after its
+// subfolders. Keyed by stored subfolder path; every link names its folder.
+// $order comes from folderOrder().
+function folderLinks(PDO $pdo, $parent, array $order, $max = 30) {
+    $cols = 'id, title, url, folder, views, added_at, position';
     if ($parent === ROOT_FOLDER) {
-        $stmt = $pdo->prepare("SELECT id, title, url, folder FROM bookmarks WHERE folder IS NOT NULL AND folder NOT IN ('', ?) ORDER BY $order");
+        $stmt = $pdo->prepare("SELECT $cols FROM bookmarks WHERE folder IS NOT NULL AND folder NOT IN ('', ?)");
         $stmt->execute([ROOT_FOLDER]);
-        $prefix = '';
     } else {
-        $stmt = $pdo->prepare("SELECT id, title, url, folder FROM bookmarks WHERE substr(folder, 1, length(?) + 1) = ? || '/' ORDER BY $order");
+        $stmt = $pdo->prepare("SELECT $cols FROM bookmarks WHERE substr(folder, 1, length(?) + 1) = ? || '/'");
         $stmt->execute([$parent, $parent]);
-        $prefix = $parent . '/';
     }
-    $links = [];
+    $byFolder = [];
     while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
-        $folder = (string)$row['folder'];
-        $rest = substr($folder, strlen($prefix));
-        $i = strpos($rest, '/');
-        $child = $prefix . ($i === false ? $rest : substr($rest, 0, $i)); // the subfolder whose subtree holds it
-        if (count($links[$child] ?? []) >= $max) continue;
-        $links[$child][] = ['id' => $row['id'], 'title' => $row['title'], 'url' => $row['url'], 'folder' => $folder];
+        $row['position'] = $row['position'] === null ? null : (int)$row['position'];
+        $byFolder[(string)$row['folder']][] = $row;
+    }
+    $children = $order['children'];
+    $gather = function ($f) use (&$gather, $byFolder, $children) {
+        $all = $byFolder[$f] ?? [];
+        foreach ($children[$f] ?? [] as $c) $all = array_merge($all, $gather($c));
+        return $all;
+    };
+    $collect = function ($f) use (&$collect, $gather, $byFolder, $children, $order, $max) {
+        $mode = $order['modes'][$f] ?? DEFAULT_SORT;
+        if ($mode !== 'custom') {
+            $all = $gather($f);
+            usort($all, linkComparator($mode));
+            return $all;
+        }
+        $out = $byFolder[$f] ?? [];
+        usort($out, linkComparator('custom'));
+        foreach ($children[$f] ?? [] as $c) {
+            if (count($out) >= $max) break;
+            $out = array_merge($out, $collect($c));
+        }
+        return $out;
+    };
+    $links = [];
+    foreach ($children[$parent] ?? [] as $child) {
+        $items = array_slice($collect($child), 0, $max);
+        if ($items) $links[$child] = array_map(fn($r) => ['id' => $r['id'], 'title' => $r['title'], 'url' => $r['url'], 'folder' => $r['folder']], $items);
     }
     return $links;
 }

@@ -49,7 +49,12 @@ if ($action === 'load') {
     $tagFilter = $_GET['category'] ?? 'All';
     $allFolders = ($_GET['all'] ?? '') === '1';
     $folder = folderPathFromInput($_GET['folder'] ?? '');
-    $sort = $_GET['sort'] ?? 'date';
+    // The folder's own mode; guests and searches may ask for another one, which is not stored
+    $viewSort = validSort($_GET['sort'] ?? '');
+    repairFolderAncestors($pdo);
+    $order = folderOrder($pdo, $viewSort ? [$folder => $viewSort] : []);
+    $sort = $order['modes'][$folder] ?? DEFAULT_SORT;
+    if ($search !== '' && $sort === 'custom') $sort = 'name'; // results come from many folders
 
     $query = "SELECT id, title, url, image, category, folder, views, added_at FROM bookmarks WHERE 1=1";
     $params = [];
@@ -87,24 +92,49 @@ if ($action === 'load') {
     $uniqueTags = array_values(array_unique(array_filter($allTags)));
     sort($uniqueTags);
     
-    // All folders (full paths) with the number of bookmarks directly inside
-    repairFolderAncestors($pdo);
-    $folderStmt = $pdo->query("SELECT f.name, COUNT(b.id) as count FROM folders f LEFT JOIN bookmarks b ON f.name = b.folder GROUP BY f.name ORDER BY f.name ASC");
-    $folders = $folderStmt->fetchAll(PDO::FETCH_ASSOC);
+    // All folders (full paths) in tree order, each level in the mode of its
+    // parent, with the number of bookmarks directly inside
+    $folders = folderList($order);
     $rootCount = (int)$pdo->query("SELECT COUNT(*) FROM bookmarks WHERE folder = 'Uncategorized' OR folder = '' OR folder IS NULL")->fetchColumn();
     // Mosaic (grid view) and first links (list view) of the subfolder cards,
     // only needed when the folder view is rebuilt
     $rebuild = $offset === 0 && $search === '';
     $previews = $rebuild ? folderPreviews($pdo, $folder) : [];
-    $links = $rebuild ? folderLinks($pdo, $folder, $sort) : [];
+    $links = $rebuild ? folderLinks($pdo, $folder, $order) : [];
     // Stored icons of every host the page shows one for: cards, mosaic tiles
     // without a preview image and the links of the folder rows
     $hosts = array_map(fn($b) => urlHost($b['url']), $bookmarks);
     foreach ($previews as $items) foreach ($items as $it) if ($it['image'] === '') $hosts[] = urlHost($it['url']);
     foreach ($links as $items) foreach ($items as $it) $hosts[] = urlHost($it['url']);
 
-    echo json_encode(['bookmarks' => $bookmarks, 'categories' => $uniqueTags, 'folders' => $folders, 'root_count' => $rootCount,
+    echo json_encode(['bookmarks' => $bookmarks, 'categories' => $uniqueTags, 'folders' => $folders, 'root_count' => $rootCount, 'sort' => $sort,
         'folder_previews' => (object)$previews, 'folder_links' => (object)$links, 'icons' => (object)faviconPaths($pdo, $hosts)]);
+    exit;
+}
+
+// Sort mode of a folder; scope "subtree" makes every folder below follow it.
+if ($action === 'folder_sort' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $mode = validSort($_POST['sort'] ?? '');
+    if (!$mode) { echo json_encode(['success' => false, 'error' => 'Unknown sort order.']); exit; }
+    $error = setFolderSort($pdo, folderPathFromInput($_POST['path'] ?? ''), $mode, ($_POST['scope'] ?? '') === 'subtree');
+    echo json_encode($error ? ['success' => false, 'error' => $error] : ['success' => true, 'sort' => $mode]);
+    exit;
+}
+
+// Moves links (type bookmark, ids) or subfolders (type folder, raw paths) of a
+// folder before or after another one of the same type, or one step (first, up,
+// down, last). A folder in another mode switches to custom.
+if ($action === 'reorder' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $type = ($_POST['type'] ?? '') === 'folder' ? 'folder' : 'bookmark';
+    $key = $type === 'folder' ? fn($v) => folderPathFromInput((string)$v) : fn($v) => (int)$v;
+    $keys = json_decode($_POST['keys'] ?? '[]', true);
+    $keys = is_array($keys) ? array_map($key, array_filter($keys, 'is_scalar')) : [];
+    $where = [];
+    foreach (['before', 'after'] as $w) if (is_scalar($_POST[$w] ?? null) && $_POST[$w] !== '') $where = [$w => $key($_POST[$w])];
+    if (!$where && in_array($_POST['step'] ?? '', ['first', 'up', 'down', 'last'], true)) $where = ['step' => $_POST['step']];
+    if (!$keys || !$where) { echo json_encode(['success' => false, 'error' => 'Invalid request.']); exit; }
+    $r = reorderItems($pdo, folderPathFromInput($_POST['folder'] ?? ''), $type, $keys, $where);
+    echo json_encode(isset($r['error']) ? ['success' => false, 'error' => $r['error']] : ['success' => true] + $r);
     exit;
 }
 
@@ -175,6 +205,7 @@ if ($action === 'add' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $title = htmlspecialchars($meta['title'] ?? (string)parse_url($url, PHP_URL_HOST));
             $pdo->prepare("INSERT INTO bookmarks (title, url, image, category, folder) VALUES (?, ?, ?, ?, ?)")
                 ->execute([$title, $url, $imagePath, $tags, $folder]);
+            placeInFolder($pdo, 'bookmarks', $folder, [(int)$pdo->lastInsertId()]);
             echo json_encode(['success' => true]);
             exit;
         }
@@ -204,8 +235,13 @@ if ($action === 'bulk' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif ($task === 'refolder') {
         $newFolder = folderPathFromInput($_POST['new_folder'] ?? '');
         ensureFolderPath($pdo, $newFolder);
+        $stmt = $pdo->prepare("SELECT id, folder FROM bookmarks WHERE id IN ($placeholders)");
+        $stmt->execute($ids);
+        $moving = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) if (linkFolder($row['folder']) !== $newFolder) $moving[] = (int)$row['id'];
         $params = array_merge([$newFolder], $ids);
         $pdo->prepare("UPDATE bookmarks SET folder = ? WHERE id IN ($placeholders)")->execute($params);
+        placeInFolder($pdo, 'bookmarks', $newFolder, array_values(array_intersect($ids, $moving)));
     }
     echo json_encode(['success' => true]);
     exit;
@@ -268,6 +304,7 @@ if ($action === 'edit' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         $pdo->prepare("UPDATE bookmarks SET title = ?, url = ?, image = ?, category = ?, folder = ? WHERE id = ?")
             ->execute([$newTitle, $newUrl, $imagePath, $newTags, $newFolder, $id]);
+        if (linkFolder($bookmark['folder']) !== $newFolder) placeInFolder($pdo, 'bookmarks', $newFolder, [(int)$bookmark['id']]);
         echo json_encode(['success' => true]);
         exit;
     }

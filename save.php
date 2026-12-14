@@ -46,7 +46,8 @@ if (isValidBookmarkUrl($url)) {
         
         $stmt = $pdo->prepare("INSERT INTO bookmarks (title, url, image, category, folder) VALUES (?, ?, ?, ?, ?)");
         $stmt->execute([$title, $url, $imagePath, $category, $folder]);
-        
+        placeInFolder($pdo, 'bookmarks', $folder, [(int)$pdo->lastInsertId()]);
+
         $status = 'success';
         $message = 'Saved successfully!';
     }
